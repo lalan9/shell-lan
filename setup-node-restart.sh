@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================
-# NodeH 服务自动重启安装脚本
+# NodeH 服务自动重启安装脚本 (无交互开机自启版)
 # 兼容 Debian 11 (Bullseye) 和 12 (Bookworm)
 # 目标服务: xboard-node.service
 # ============================================
@@ -72,13 +72,7 @@ check_nodeh_service() {
         echo
         return 0
     else
-        log_warning "未找到 $SERVICE_NAME！"
-        read -p "是否继续安装？(y/n): " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            log_error "退出安装..."
-            exit 1
-        fi
+        log_warning "未找到 $SERVICE_NAME！但将继续安装定时器配置..."
         return 1
     fi
 }
@@ -168,11 +162,17 @@ setup_log_file() {
     log_success "日志文件已创建: /var/log/nodeh-restart.log"
 }
 
-# 方案一：使用 systemd timer（推荐）
+# 配置 systemd 定时器与开机自启
 setup_systemd_timer() {
-    log_info "正在配置 systemd 定时器（推荐方案）..."
+    log_info "正在配置 Systemd 定时器与开机自启..."
 
-    # 创建 service 文件
+    # 1. 确保 xboard-node.service 本身已开启开机自启
+    if systemctl list-units --full -all | grep -q "$SERVICE_NAME"; then
+        systemctl enable "$SERVICE_NAME" 2>/dev/null || true
+        log_success "已将 $SERVICE_NAME 设置为开机自启"
+    fi
+
+    # 2. 创建用于执行重启脚本的 service 文件
     cat > /etc/systemd/system/nodeh-restart.service << 'EOF'
 [Unit]
 Description=重启 xboard-node.service
@@ -189,7 +189,7 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
-    # 创建 timer 文件
+    # 3. 创建 timer 文件
     cat > /etc/systemd/system/nodeh-restart.timer << 'EOF'
 [Unit]
 Description=每小时重启 xboard-node.service
@@ -206,181 +206,23 @@ RandomizedDelaySec=30
 WantedBy=timers.target
 EOF
 
-    # 重载 systemd
+    # 重载 systemd 配置
     systemctl daemon-reload
 
-    # 启用并启动 timer
+    # 4. 设置定时器开机自启并立即启动
     systemctl enable nodeh-restart.timer
     systemctl start nodeh-restart.timer
 
-    log_success "Systemd 定时器已创建并启动"
-    log_info "定时器状态:"
+    log_success "Systemd 定时器配置完成并已设置开机自启"
+    log_info "定时器当前状态:"
     systemctl status nodeh-restart.timer --no-pager
-}
-
-# 方案二：使用 cron（备选）
-setup_cron() {
-    log_info "正在配置 cron 定时任务（备选方案）..."
-
-    # 检查 cron 是否安装
-    if ! command -v crontab &> /dev/null; then
-        log_info "正在安装 cron..."
-        apt-get update -qq
-        apt-get install -y cron
-    fi
-
-    # 添加 cron 任务
-    CRON_JOB="0 * * * * /usr/local/bin/restart-nodeh.sh > /dev/null 2>&1"
-    
-    # 检查是否已存在
-    if crontab -l 2>/dev/null | grep -q "restart-nodeh.sh"; then
-        log_warning "cron 任务已存在，正在移除旧条目..."
-        crontab -l 2>/dev/null | grep -v "restart-nodeh.sh" | crontab -
-    fi
-
-    # 添加新任务
-    (crontab -l 2>/dev/null; echo "$CRON_JOB") | crontab -
-
-    # 重启 cron
-    systemctl restart cron
-    systemctl enable cron
-
-    log_success "cron 任务已添加: $CRON_JOB"
-}
-
-# 选择安装方式
-choose_installation() {
-    echo
-    log_info "请选择安装方式:"
-    echo "  1) Systemd 定时器（Debian 11/12 推荐）"
-    echo "  2) Cron 定时任务（传统方式）"
-    echo "  3) 两者都安装（定时器为主）"
-    echo "  4) 取消安装"
-    read -p "请输入选择 [1-4]: " choice
-
-    case $choice in
-        1)
-            setup_systemd_timer
-            ;;
-        2)
-            setup_cron
-            ;;
-        3)
-            setup_systemd_timer
-            setup_cron
-            log_warning "两种方式都已安装。Systemd 定时器将作为主要方式。"
-            ;;
-        4)
-            log_info "安装已取消。"
-            exit 0
-            ;;
-        *)
-            log_error "无效的选择"
-            exit 1
-            ;;
-    esac
-}
-
-# 卸载功能
-uninstall() {
-    log_warning "此操作将移除所有 xboard-node.service 的自动重启配置！"
-    read -p "确定要继续吗？(y/n): " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        log_info "正在移除 systemd 定时器..."
-        systemctl stop nodeh-restart.timer 2>/dev/null || true
-        systemctl disable nodeh-restart.timer 2>/dev/null || true
-        rm -f /etc/systemd/system/nodeh-restart.timer
-        rm -f /etc/systemd/system/nodeh-restart.service
-        
-        log_info "正在移除 cron 任务..."
-        crontab -l 2>/dev/null | grep -v "restart-nodeh.sh" | crontab - 2>/dev/null || true
-        
-        log_info "正在移除脚本和日志..."
-        rm -f /usr/local/bin/restart-nodeh.sh
-        rm -f /var/log/nodeh-restart.log
-        
-        log_info "正在重新加载 systemd..."
-        systemctl daemon-reload
-        
-        log_success "卸载完成！"
-    else
-        log_info "卸载已取消。"
-    fi
-}
-
-# 显示状态
-show_status() {
-    log_info "=== NodeH 自动重启状态 ==="
-    
-    echo -e "\n${BLUE}目标服务:${NC}"
-    if systemctl list-units --full -all | grep -q "xboard-node.service"; then
-        echo "  服务名: xboard-node.service"
-        echo "  状态: $(systemctl is-active xboard-node.service 2>/dev/null || echo '未知')"
-    else
-        echo "  服务名: xboard-node.service（未找到）"
-    fi
-    
-    echo -e "\n${BLUE}Systemd 定时器:${NC}"
-    if systemctl is-active --quiet nodeh-restart.timer 2>/dev/null; then
-        echo "  状态: $(systemctl is-active nodeh-restart.timer)"
-        echo "  下次执行: $(systemctl list-timers nodeh-restart.timer --no-pager | grep -v 'NEXT' | awk '{print $1, $2}')"
-    else
-        echo "  状态: 未安装或未激活"
-    fi
-    
-    echo -e "\n${BLUE}Cron 定时任务:${NC}"
-    if crontab -l 2>/dev/null | grep -q "restart-nodeh.sh"; then
-        echo "  状态: 已安装"
-        echo "  任务:"
-        crontab -l 2>/dev/null | grep "restart-nodeh.sh" | sed 's/^/    /'
-    else
-        echo "  状态: 未安装"
-    fi
-    
-    echo -e "\n${BLUE}最近的日志记录:${NC}"
-    if [[ -f /var/log/nodeh-restart.log ]]; then
-        tail -5 /var/log/nodeh-restart.log | sed 's/^/  /'
-    else
-        echo "  未找到日志文件"
-    fi
-}
-
-# 手动测试
-test_restart() {
-    log_info "正在测试 xboard-node.service 重启脚本..."
-    
-    if systemctl list-units --full -all | grep -q "xboard-node.service"; then
-        log_info "当前服务状态:"
-        systemctl status xboard-node.service --no-pager -l | head -5
-        
-        log_info "正在执行重启脚本..."
-        /usr/local/bin/restart-nodeh.sh
-        
-        log_success "测试完成"
-        log_info "新的服务状态:"
-        systemctl status xboard-node.service --no-pager -l | head -5
-    else
-        log_error "未找到 xboard-node.service，无法测试"
-    fi
-}
-
-# 查看日志
-view_logs() {
-    if [[ -f /var/log/nodeh-restart.log ]]; then
-        log_info "正在显示实时日志（按 Ctrl+C 退出）..."
-        echo "=========================================="
-        tail -f /var/log/nodeh-restart.log
-    else
-        log_error "日志文件不存在"
-    fi
 }
 
 # 主函数
 main() {
     clear
     echo "=========================================="
-    echo "  NodeH 服务自动重启安装脚本"
+    echo "  NodeH 服务自动重启安装脚本 (Systemd 模式)"
     echo "  兼容 Debian 11/12"
     echo "  目标服务: xboard-node.service"
     echo "=========================================="
@@ -399,54 +241,18 @@ main() {
     create_restart_script
     setup_log_file
     
-    # 显示菜单
-    echo
-    log_info "请选择操作:"
-    echo "  1) 安装自动重启"
-    echo "  2) 查看状态"
-    echo "  3) 卸载"
-    echo "  4) 测试重启脚本"
-    echo "  5) 查看日志"
-    echo "  6) 退出"
-    read -p "请输入选择 [1-6]: " action
-    
-    case $action in
-        1)
-            choose_installation
-            show_status
-            ;;
-        2)
-            show_status
-            ;;
-        3)
-            uninstall
-            ;;
-        4)
-            test_restart
-            ;;
-        5)
-            view_logs
-            ;;
-        6)
-            log_info "退出程序..."
-            exit 0
-            ;;
-        *)
-            log_error "无效的选择"
-            exit 1
-            ;;
-    esac
+    # 直接执行 Systemd 定时器配置
+    setup_systemd_timer
     
     echo
-    log_success "操作完成！"
+    log_success "安装已全部自动完成！"
     log_info "日志文件位置: /var/log/nodeh-restart.log"
-    log_info "手动重启命令: /usr/local/bin/restart-nodeh.sh"
+    log_info "手动测试重启: /usr/local/bin/restart-nodeh.sh"
     echo
-    log_info "定时器管理命令:"
-    echo "  - 启动: systemctl start nodeh-restart.timer"
-    echo "  - 停止: systemctl stop nodeh-restart.timer"
-    echo "  - 状态: systemctl status nodeh-restart.timer"
-    echo "  - 禁用: systemctl disable nodeh-restart.timer"
+    log_info "定时器管理常用命令:"
+    echo "  - 查看下次执行时间: systemctl list-timers nodeh-restart.timer"
+    echo "  - 停止定时重启:     systemctl stop nodeh-restart.timer"
+    echo "  - 禁用开机自启定时器: systemctl disable nodeh-restart.timer"
 }
 
 # 执行主函数
