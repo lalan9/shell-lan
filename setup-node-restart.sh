@@ -1,11 +1,11 @@
 #!/bin/bash
 # ============================================
-# NodeH 内存检测自动重启安装脚本
+# NodeH 内存/CPU检测自动重启安装脚本
 # Debian 11 / Debian 12
 #
 # 每小时检测一次
-# 内存 >90% 自动重启 xboard-node.service
-# 内存正常不重启
+# 内存 >90% 或 CPU >85% 自动重启 xboard-node.service
+# 指标正常不重启
 # ============================================
 
 set -e
@@ -189,6 +189,17 @@ get_memory_usage(){
 
 
 
+# 获取CPU使用率（1秒采样）
+
+get_cpu_usage(){
+
+    vmstat 1 2 | awk 'NR==4 {printf("%.0f", 100-$15)}'
+
+}
+
+
+
+
 main(){
 
 
@@ -198,19 +209,21 @@ main(){
 
     MEMORY_USAGE=$(get_memory_usage)
 
-
-
-    log_message "当前内存使用率: ${MEMORY_USAGE}%"
-
-
-
-    # 内存正常
-
-    if [ "$MEMORY_USAGE" -le 90 ]; then
+    CPU_USAGE=$(get_cpu_usage)
 
 
 
-        log_message "内存低于90%，不执行重启"
+    log_message "当前内存使用率: ${MEMORY_USAGE}% | CPU使用率: ${CPU_USAGE}%"
+
+
+
+    # 内存和CPU都正常
+
+    if [ "$MEMORY_USAGE" -le 90 ] && [ "$CPU_USAGE" -le 85 ]; then
+
+
+
+        log_message "内存<=90% 且 CPU<=85%，不执行重启"
 
 
 
@@ -251,9 +264,19 @@ main(){
 
 
 
-    # 超过90%
+    # 任一指标超标
 
-    log_message "内存超过90%，准备处理"
+    if [ "$MEMORY_USAGE" -gt 90 ]; then
+
+        log_message "内存超过90%，触发处理"
+
+    fi
+
+    if [ "$CPU_USAGE" -gt 85 ]; then
+
+        log_message "CPU超过85%，触发处理"
+
+    fi
 
 
 
@@ -385,7 +408,7 @@ cat > /etc/systemd/system/nodeh-restart.service << EOF
 
 [Unit]
 
-Description=检测xboard-node内存
+Description=检测xboard-node内存和CPU
 
 
 After=network.target
@@ -416,7 +439,7 @@ cat > /etc/systemd/system/nodeh-restart.timer << EOF
 
 [Unit]
 
-Description=每小时检测xboard-node内存并按条件重启
+Description=每小时检测xboard-node内存和CPU并按条件重启
 
 
 Requires=nodeh-restart.service
@@ -479,7 +502,7 @@ clear
 
 echo "=========================================="
 
-echo " NodeH 内存检测自动重启"
+echo " NodeH 内存/CPU检测自动重启"
 
 echo " xboard-node.service"
 
